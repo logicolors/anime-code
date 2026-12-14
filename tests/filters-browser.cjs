@@ -15,7 +15,18 @@ const data=require('../anime_list.json');
   const base=worker.base;
   const tag=(kind,name)=>page.locator('#'+kind+'Tags').getByRole('checkbox',{name,exact:true});
   const add=async(kind,name)=>{await page.fill('#'+kind+'TagInput',name);await page.click(kind==='exclude'?'#addExcludeTag':'#addIncludeTag');};
-  await page.goto(base);await page.fill('#playerName','筛选测试');await page.click('#createRoom');
+  // A stand-in for bangumi.wiki's mirror list. The mirror it rates higher goes
+  // first; one that is offline, or whose host is no host name, is left out.
+  const mirror=(id,weight,status,hosts)=>({id,weight,status,services:Object.entries(hosts).map(([id,host])=>({id,hosts:[host]}))});
+  const mirrorList={mirrors:[mirror('light',100,'active',{main:'light.test',lain:'lain.light.test',api:'api.light.test'}),
+   mirror('heavy',900,'active',{lain:'lain.mirror.test',api:'api.mirror.test'}),
+   mirror('gone',1000,'offline',{lain:'lain.gone.test',api:'api.gone.test'}),
+   mirror('odd',950,'active',{lain:'lain.odd.test/x?',api:'javascript:alert(1)'})]};
+  await context.route('https://bangumi.wiki/api/v1/mirrors',route=>route.fulfill({headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/json',body:JSON.stringify(mirrorList)}));
+  await page.goto(base);
+  await page.waitForFunction(()=>imageHosts.length>2);
+  assert.deepEqual(await page.evaluate(()=>[imageHosts,bangumiApis]),[['lain.mirror.test','lain.light.test','bgmimg.anibt.net','lain.bgm.tv'],['https://api.bgm.tv','https://api.mirror.test','https://api.light.test']]);
+  await page.fill('#playerName','筛选测试');await page.click('#createRoom');
   await page.waitForFunction(()=>allAnime.length>200);
   await page.click('#roomFilters');
   await expect(page.locator('#filterForm input[type=range]')).toHaveCount(5);
@@ -110,7 +121,7 @@ const data=require('../anime_list.json');
    friend:[...known.slice(60,80).map(id=>[id,2]),...known.slice(100,140).map(id=>[id,5])],
    fallback:known.slice(140,180).map(id=>[id,2]),
    named:known.slice(180,200).map(id=>[id,2])};
-  await context.route(/^https:\/\/api\.(bgm\.tv|bangumi\.vip)\/(v0\/)?users?\//,route=>{
+  await context.route(/^https:\/\/api\.(bgm\.tv|mirror\.test|light\.test)\/(v0\/)?users?\//,route=>{
    const url=new URL(route.request().url()),parts=url.pathname.split('/'),headers={'Access-Control-Allow-Origin':'*'};
    if(parts[1]==='user'){
     requests.push(url.host+' uid '+parts[2]);
@@ -162,7 +173,8 @@ const data=require('../anime_list.json');
   await expect(page.locator(".pool-option",{hasText:G.name(data[75])}).first().locator("small")).toContainText('tester、friend');
   await page.fill('#bangumiUser','fallback');await page.click('#readBangumi');
   await expect(page.locator('#poolPicked')).toHaveText('已选 139 / 180');
-  assert.ok(requests.includes('api.bangumi.vip fallback 0'),'a failing official API hands over to the mirror');
+  assert.ok(requests.includes('api.mirror.test fallback 0'),'a failing official API hands over to the mirror');
+  assert.ok(!requests.some(r=>r.startsWith('api.light.test ')),'the mirrors after the one that answered are left alone');
   await page.fill('#bangumiUser','4242');await page.click('#readBangumi');
   await expect(page.locator('#bangumiStatus')).toHaveText('已读取「named（UID 4242）」的 20 部动画收藏。');
   await expect(page.locator('#poolPicked')).toHaveText('已选 159 / 200');
@@ -185,8 +197,16 @@ const data=require('../anime_list.json');
   await expect(page.locator('#roomPoolCount')).toHaveText(poolTotal.toLocaleString());
   await expect(page.locator('#settingsSummary')).toContainText('Bangumi 收藏（tester、friend、fallback、named · 159 部）');
   // After a reload the saved ticks come back as they were, regrouped once the
-  // collections are read again.
-  await page.reload();await page.waitForFunction(()=>allAnime.length>200);await page.click('#roomFilters');
+  // collections are read again. With bangumi.wiki out of reach the mirrors kept
+  // from the last visit serve.
+  await context.unroute('https://bangumi.wiki/api/v1/mirrors');
+  await page.reload();await page.waitForFunction(()=>allAnime.length>200);
+  assert.deepEqual(await page.evaluate(()=>[imageHosts,bangumiApis]),[['lain.mirror.test','lain.light.test','bgmimg.anibt.net','lain.bgm.tv'],['https://api.bgm.tv','https://api.mirror.test','https://api.light.test']]);
+  // The host that answered on the last visit moves to the front of its list.
+  await page.evaluate(()=>{localStorage.setItem('anicode-bangumi-api','https://api.light.test');localStorage.setItem('anicode-image-host','lain.bgm.tv');});
+  await page.reload();await page.waitForFunction(()=>allAnime.length>200);
+  assert.deepEqual(await page.evaluate(()=>[imageHosts,bangumiApis]),[['lain.bgm.tv','lain.mirror.test','lain.light.test','bgmimg.anibt.net'],['https://api.light.test','https://api.bgm.tv','https://api.mirror.test']]);
+  await page.click('#roomFilters');
   await expect(page.locator('#poolSummary')).toHaveText('tester、friend、fallback、named · 已选 159 部');
   await page.click('#openBangumi');
   await expect(page.locator('#poolPicked')).toHaveText('已选 159 / 200');

@@ -3,16 +3,55 @@ const $=id=>document.getElementById(id), G=window.AniGame;
 let allAnime=window.ANICODE_FALLBACK || [], dataDate=G.dataDate;
 let filters={...G.defaults,excluded:[...G.defaults.excluded],included:[...(G.defaults.included||[])]}, game=null, view='guesser', selected=null, coverMode=localStorage.getItem('anicode-cover-mode')||(localStorage.getItem('anicode-show-covers')==='false'?'none':'adaptive');
 let tagCatalog={exclude:[...G.excludedTags],include:[]};
-// The Bangumi mirror first, then another mirror reachable without a proxy, then the official host.
-const imageHosts=['lain.bangumi.vip','bgmimg.anibt.net','lain.bgm.tv'];
-// The host that answered first on the last visit is tried first, so a returning
-// player neither waits on a host that is down for them nor misses the covers
-// the browser has already cached under that host's URLs.
-const savedHost=localStorage.getItem('anicode-image-host');
-if(imageHosts.includes(savedHost))imageHosts.unshift(...imageHosts.splice(imageHosts.indexOf(savedHost),1));
-let hostSaved=false;
-function saveHost(src){if(hostSaved)return;hostSaved=true;const host=new URL(src).hostname;if(imageHosts.includes(host))localStorage.setItem('anicode-image-host',host);}
+// Stand-in for AbortSignal.timeout, which browsers before Safari 16 and Chrome 103 lack.
+const timeoutSignal=ms=>{if(AbortSignal.timeout)return AbortSignal.timeout(ms);const controller=new AbortController();setTimeout(()=>controller.abort(new DOMException('signal timed out','TimeoutError')),ms);return controller.signal;};
+// Bangumi's mirrors come and go, so none is named here: bangumi.wiki keeps the
+// list of those still up. Covers try its mirrors first, then another mirror
+// reachable without a proxy, then the official host. The collection API starts
+// with the official host and falls back to the mirrors.
+const imageHosts=[],bangumiApis=[];
+// In both lists the host that answered first on the last visit is tried first,
+// so a returning player neither waits on a host that is down for them nor misses
+// the covers the browser has already cached under that host's URLs.
+function useMirrors(mirrors){
+  const order=(list,hosts,key)=>{
+    const saved=localStorage.getItem(key);
+    list.splice(0,list.length,...new Set(hosts));
+    if(list.includes(saved))list.unshift(...list.splice(list.indexOf(saved),1));
+  };
+  order(imageHosts,[...mirrors.lain,'bgmimg.anibt.net','lain.bgm.tv'],'anicode-image-host');
+  order(bangumiApis,['https://api.bgm.tv',...mirrors.api.map(host=>'https://'+host)],'anicode-bangumi-api');
+}
+// Only plain host names are taken from the list, and no more than a handful, as
+// every one of them may be tried for a cover that will not load.
+const hostName=/^[a-z0-9-]+(\.[a-z0-9-]+)+$/;
+const hostList=list=>Array.isArray(list)?[...new Set(list.filter(host=>typeof host==='string'&&hostName.test(host)))].slice(0,8):[];
+// The mirrors' cover hosts and API hosts, the mirrors the site rates higher first.
+function mirrorHosts(body){
+  const found={lain:[],api:[]};
+  const mirrors=body.mirrors.filter(mirror=>mirror&&mirror.status==='active'&&Array.isArray(mirror.services)).sort((a,b)=>(Number(b.weight)||0)-(Number(a.weight)||0));
+  for(const mirror of mirrors)for(const service of mirror.services)if(service&&(service.id==='lain'||service.id==='api'))found[service.id].push(...hostList(service.hosts));
+  return {lain:hostList(found.lain),api:hostList(found.api)};
+}
 const imageCache=new Map();
+// The list is read on every visit. Until it arrives, and when the site cannot be
+// reached, the one kept from the last visit is used, unless it is over a week
+// old: by then its mirrors have likely gone.
+let savedMirrors=null;
+try{savedMirrors=JSON.parse(localStorage.getItem('anicode-mirrors'));}catch{}
+let mirrorsKnown=!!savedMirrors&&Date.now()-savedMirrors.at<7*864e5;
+useMirrors(mirrorsKnown?{lain:hostList(savedMirrors.lain),api:hostList(savedMirrors.api)}:{lain:[],api:[]});
+fetch('https://bangumi.wiki/api/v1/mirrors',{signal:timeoutSignal(10000)}).then(response=>response.ok?response.json():Promise.reject()).then(body=>{
+  const mirrors=mirrorHosts(body);
+  localStorage.setItem('anicode-mirrors',JSON.stringify({at:Date.now(),lain:mirrors.lain,api:mirrors.api}));
+  useMirrors(mirrors);
+  // A cover the earlier hosts could not serve gets another try on these.
+  imageCache.forEach((src,path)=>{if(src===false)imageCache.delete(path);});
+}).catch(()=>{}).then(()=>{mirrorsKnown=true;});
+// A first visit starts loading covers before the list is in. The host serving
+// those is not remembered, or it would stay ahead of the mirrors from then on.
+let hostSaved=false;
+function saveHost(src){if(hostSaved||!mirrorsKnown)return;hostSaved=true;const host=new URL(src).hostname;if(imageHosts.includes(host))localStorage.setItem('anicode-image-host',host);}
 function el(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;}
 function openDialog(id){if(!$(id).open)$(id).showModal();}
 function closeDialogs(){document.querySelectorAll('dialog[open]').forEach(d=>d.close());}
@@ -261,15 +300,14 @@ function logTurn(t,ended){
 function pinLog(page){logPin=page>=logPages()?null:{deal:logDeal(game),page:Math.max(0,page)};renderLog();}
 // The share image: the finished match drawn on a canvas from the turn record.
 // A cover only goes on the canvas if its host allows cross-origin reads, or the
-// canvas could not be saved, so covers are asked for with CORS from the mirrors
-// known to allow it first, and a card whose cover won't come keeps a placeholder.
+// canvas could not be saved, so covers are asked for with CORS, from the host
+// that last served one first, and a card whose cover won't come keeps a placeholder.
 const shareColors={red:'#df6178',blue:'#619ada',neutral:'#a6a6b3',assassin:'#353541',text:'#252536',muted:'#8e8ea0',pink:'#d96f80',bg:'#f2f2f7',border:'#e0e0ea'};
 const shareWidth=800,shareFont='-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif';
 function shareCover(anime){
   const path=String(anime.image_url||'').match(/^https?:\/\/[^/]+(\/.*)$/)?.[1];
   if(!path)return Promise.resolve(null);
-  const corsHosts=['lain.bangumi.vip','bgmimg.anibt.net'];
-  const hosts=[...corsHosts,...imageHosts.filter(host=>!corsHosts.includes(host))];
+  const hosts=[...imageHosts];
   return new Promise(resolve=>{
     const img=new Image();let attempt=0;
     const timer=setTimeout(()=>{img.onload=img.onerror=null;resolve(null);},6000);
@@ -554,13 +592,7 @@ function addTag(kind){
   selected[kind==='exclude'?'excluded':'included'].push(tag);
   renderTagFilters(selected);input.value='';$('tagStatus').textContent='';updatePoolCount();input.focus();
 }
-// Stand-in for AbortSignal.timeout, which browsers before Safari 16 and Chrome 103 lack.
-const timeoutSignal=ms=>{if(AbortSignal.timeout)return AbortSignal.timeout(ms);const controller=new AbortController();setTimeout(()=>controller.abort(new DOMException('signal timed out','TimeoutError')),ms);return controller.signal;};
-// Bangumi collections as the pool. The official API is tried first, then the
-// mirror; whichever answered last time goes first, as with the cover hosts.
-const bangumiApis=['https://api.bgm.tv','https://api.bangumi.vip'];
-const savedApi=localStorage.getItem('anicode-bangumi-api');
-if(bangumiApis.includes(savedApi))bangumiApis.unshift(...bangumiApis.splice(bangumiApis.indexOf(savedApi),1));
+// Bangumi collections as the pool, read from the hosts in bangumiApis.
 // Collection types in list order. Watched and watching start ticked; the rest are
 // listed for picking by hand. Type 0 holds saved picks whose collection this
 // browser has not read.
@@ -597,7 +629,8 @@ async function bangumiUsername(api,uid){
 async function readCollections(user,progress){
   const key=user.toLowerCase();
   if(bangumiCache.has(key))return bangumiCache.get(key);
-  for(const api of bangumiApis){
+  // A copy, as the mirror list may arrive and reorder the hosts during a read.
+  for(const api of [...bangumiApis]){
     const items=new Map(),add=page=>{for(const c of page.data)if(Number.isInteger(c.subject_id)&&!items.has(c.subject_id))items.set(c.subject_id,c.type);};
     try{
       // Collections are looked up by name. A UID only doubles as one for
